@@ -1,12 +1,14 @@
 {
-  "name": "app",
+  "name": "all-in-one",
   "version": "1.0.0",
   "main": "index.ts",
   "dependencies": {
     "expo": "~57.0.7",
     "expo-status-bar": "~57.0.1",
     "react": "19.2.3",
-    "react-native": "0.86.0"
+    "react-dom": "19.2.3",
+    "react-native": "0.86.0",
+    "react-native-web": "^0.21.2"
   },
   "devDependencies": {
     "@types/react": "~19.2.2",
@@ -15,6 +17,8 @@
   "scripts": {
     "start": "expo start",
     "android": "expo start --android",
+    "app:android": "expo start --android --port 8082",
+    "emu:start": "cmd /c \"\"C:\\Users\\anis1\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Google.AndroidCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\\android.exe\" emulator start medium_phone\"",
     "ios": "expo start --ios",
     "web": "expo start --web"
   },

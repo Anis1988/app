@@ -1,0 +1,4 @@
+Run the app:
+
+cmd /c npm run emu:start
+cmd /c npm run app:android
