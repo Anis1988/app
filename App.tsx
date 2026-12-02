@@ -4,8 +4,8 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  Platform,
   Pressable,
-  SafeAreaView,
   ScrollView,
   SectionList,
   StyleSheet,
@@ -15,7 +15,23 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { APP_KEYS, isEmailJsConfigured } from "./src/config/keys";
+
+// Alert.alert is a no-op in react-native-web, so on web fall back to window.alert.
+function notify(title: string, message: string) {
+  if (Platform.OS === "web") {
+    if (typeof window !== "undefined" && typeof window.alert === "function") {
+      window.alert(`${title}\n\n${message}`);
+    }
+    return;
+  }
+  Alert.alert(title, message);
+}
+
+const USE_NATIVE_DRIVER = Platform.OS !== "web";
+
+let foodLogSeq = 0;
 
 type TabKey = "news" | "finance" | "calories" | "settings";
 
@@ -246,6 +262,9 @@ async function sendEmailNotification(
       error: normalizedError || `HTTP ${response.status}`,
     };
   } catch (error) {
+    if (controller.signal.aborted) {
+      return { ok: false, error: "Email request timed out. Check your connection and try again." };
+    }
     const fallback = "Network request failed.";
     const messageText = error instanceof Error ? error.message : fallback;
     return { ok: false, error: messageText || fallback };
@@ -274,6 +293,14 @@ function SectionCard(props: { title: string; children: React.ReactNode }) {
 }
 
 export default function App() {
+  return (
+    <SafeAreaProvider>
+      <AppContent />
+    </SafeAreaProvider>
+  );
+}
+
+function AppContent() {
   const { width: screenWidth } = useWindowDimensions();
   const heroAnim = useRef(new Animated.Value(0)).current;
   const listAnim = useRef(new Animated.Value(0)).current;
@@ -293,6 +320,7 @@ export default function App() {
   const [newsQuery, setNewsQuery] = useState("");
   const [onlyMajor, setOnlyMajor] = useState(false);
   const [sendingStoryId, setSendingStoryId] = useState<string | null>(null);
+  const [sendingAlert, setSendingAlert] = useState(false);
 
   const newsSections = useMemo(() => {
     const query = newsQuery.trim().toLowerCase();
@@ -338,12 +366,12 @@ export default function App() {
       Animated.timing(heroAnim, {
         toValue: 1,
         duration: 280,
-        useNativeDriver: true,
+        useNativeDriver: USE_NATIVE_DRIVER,
       }),
       Animated.timing(listAnim, {
         toValue: 1,
         duration: 380,
-        useNativeDriver: true,
+        useNativeDriver: USE_NATIVE_DRIVER,
       }),
     ]).start();
   }, [activeTab, heroAnim, listAnim]);
@@ -372,22 +400,30 @@ export default function App() {
   }
 
   async function handleMajorNewsAlert() {
+    if (sendingAlert) {
+      return;
+    }
     if (majorNews.length === 0) {
-      Alert.alert("No Major News", "No major news found for your selected preferences.");
+      notify("No Major News", "No major news found for your selected preferences.");
       return;
     }
 
     const topStory = majorNews[0];
-    Alert.alert("Major News Alert", `${topStory.title}\n\n${topStory.summary}`);
+    notify("Major News Alert", `${topStory.title}\n\n${topStory.summary}`);
 
-    if (emailAlertsEnabled) {
+    if (!emailAlertsEnabled) {
+      return;
+    }
+
+    setSendingAlert(true);
+    try {
       const result = await sendEmailNotification(
         `Major News: ${topStory.title}`,
         `${topStory.summary}\n\nSource category: ${topStory.category}`
       );
 
       if (result.ok) {
-        Alert.alert("EmailJS", "Email notification sent successfully.");
+        notify("EmailJS", "Email notification sent successfully.");
       } else {
         const normalized = (result.error || "").toLowerCase();
         const blockedForRuntime =
@@ -399,11 +435,10 @@ export default function App() {
             ? "Enable non-browser API access in EmailJS dashboard: Account > Security > Allow API for non-browser applications."
             : result.error ||
               "Email send failed. Check the EmailJS values in .env.local (see .env.example).";
-        Alert.alert(
-          "EmailJS",
-          detail
-        );
+        notify("EmailJS", detail);
       }
+    } finally {
+      setSendingAlert(false);
     }
   }
 
@@ -428,7 +463,7 @@ export default function App() {
       );
 
       if (result.ok) {
-        Alert.alert("Shared", "Story sent to your EmailJS recipient.");
+        notify("Shared", "Story sent to your EmailJS recipient.");
       } else {
         const normalized = (result.error || "").toLowerCase();
         const blockedForRuntime =
@@ -440,10 +475,7 @@ export default function App() {
             ? "Enable non-browser API access in EmailJS dashboard: Account > Security > Allow API for non-browser applications."
             : result.error ||
               "Email send failed. Verify your EmailJS service, template, and public key values.";
-        Alert.alert(
-          "Share Failed",
-          detail
-        );
+        notify("Share Failed", detail);
       }
     } finally {
       setSendingStoryId(null);
@@ -452,7 +484,7 @@ export default function App() {
 
   function handlePlaidConnect() {
     setConnectedToPlaid(true);
-    Alert.alert(
+    notify(
       "Plaid Connected (Mock)",
       "Bank connection simulated. Replace placeholder Plaid keys and Link flow with your real implementation."
     );
@@ -460,15 +492,16 @@ export default function App() {
 
   function addFoodLog() {
     const parsedCalories = Number(foodCalories);
-    if (!foodName.trim() || Number.isNaN(parsedCalories) || parsedCalories <= 0) {
-      Alert.alert("Invalid Entry", "Enter a food name and a valid calorie value.");
+    if (!foodName.trim() || !Number.isFinite(parsedCalories) || parsedCalories <= 0 || parsedCalories > 10000) {
+      notify("Invalid Entry", "Enter a food name and a calorie value between 1 and 10000.");
       return;
     }
 
+    foodLogSeq += 1;
     const newLog: FoodLog = {
-      id: String(Date.now()),
+      id: `${Date.now()}-${foodLogSeq}`,
       name: foodName.trim(),
-      calories: parsedCalories,
+      calories: Math.round(parsedCalories),
       meal: foodMeal.trim() || "Meal",
     };
 
@@ -599,8 +632,14 @@ export default function App() {
                     ))}
                   </View>
 
-                  <Pressable style={styles.primaryButton} onPress={handleMajorNewsAlert}>
-                    <Text style={styles.primaryButtonText}>Send Major News Alert</Text>
+                  <Pressable
+                    style={[styles.primaryButton, sendingAlert && styles.shareButtonDisabled]}
+                    onPress={handleMajorNewsAlert}
+                    disabled={sendingAlert}
+                  >
+                    <Text style={styles.primaryButtonText}>
+                      {sendingAlert ? "Sending..." : "Send Major News Alert"}
+                    </Text>
                   </Pressable>
                 </SectionCard>
               </Animated.View>
@@ -672,7 +711,7 @@ export default function App() {
             }
           />
         ) : (
-          <ScrollView contentContainerStyle={styles.scrollContent}>
+          <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
             {activeTab === "finance" && (
             <>
               <SectionCard title="Bank Connection (Plaid)">
@@ -790,6 +829,8 @@ const styles = StyleSheet.create({
   safeArea: {
     flex: 1,
     backgroundColor: "#050b16",
+    // The decorative orbs sit partly off-screen; without clipping they widen the page on web.
+    overflow: "hidden",
   },
   bgGrid: {
     position: "absolute",
