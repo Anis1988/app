@@ -15,7 +15,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
-import { APP_KEYS } from "./src/config/keys";
+import { APP_KEYS, isEmailJsConfigured } from "./src/config/keys";
 
 type TabKey = "news" | "finance" | "calories" | "settings";
 
@@ -202,6 +202,14 @@ async function sendEmailNotification(
   subject: string,
   message: string
 ): Promise<{ ok: boolean; error?: string }> {
+  if (!isEmailJsConfigured) {
+    return {
+      ok: false,
+      error:
+        "EmailJS is not configured. Set EXPO_PUBLIC_EMAILJS_SERVICE_ID, EXPO_PUBLIC_EMAILJS_TEMPLATE_ID and EXPO_PUBLIC_EMAILJS_PUBLIC_KEY in .env.local (see .env.example), then restart Expo.",
+    };
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 12000);
 
@@ -247,6 +255,9 @@ async function sendEmailNotification(
 }
 
 function maskValue(value: string): string {
+  if (!value) {
+    return "Not set";
+  }
   if (value.length <= 8) {
     return "********";
   }
@@ -387,7 +398,7 @@ export default function App() {
           blockedForRuntime
             ? "Enable non-browser API access in EmailJS dashboard: Account > Security > Allow API for non-browser applications."
             : result.error ||
-              "Email send failed. Replace placeholder keys in src/config/keys.ts with real values.";
+              "Email send failed. Check the EmailJS values in .env.local (see .env.example).";
         Alert.alert(
           "EmailJS",
           detail
@@ -667,7 +678,7 @@ export default function App() {
               <SectionCard title="Bank Connection (Plaid)">
                 <Text style={styles.bodyText}>Status: {connectedToPlaid ? "Connected" : "Not connected"}</Text>
                 <Text style={styles.bodyText}>Plaid Client ID: {maskValue(APP_KEYS.plaid.clientId)}</Text>
-                <Text style={styles.bodyText}>Sandbox Token: {maskValue(APP_KEYS.plaid.sandboxToken)}</Text>
+                <Text style={styles.bodyText}>Environment: {APP_KEYS.plaid.plaidEnv}</Text>
                 <Text style={styles.smallNote}>
                   Use clientId + secret on backend. Link token should be generated server-side and sent to app.
                 </Text>
@@ -762,7 +773,9 @@ export default function App() {
               <Text style={styles.bodyText}>EmailJS Template ID: {maskValue(APP_KEYS.emailJs.templateId)}</Text>
               <Text style={styles.bodyText}>Target email: {maskValue(APP_KEYS.emailJs.toEmail)}</Text>
               <Text style={styles.smallNote}>
-                Replace all placeholder key values in src/config/keys.ts before production release.
+                {isEmailJsConfigured
+                  ? "EmailJS keys are loaded from EXPO_PUBLIC_EMAILJS_* env vars."
+                  : "EmailJS is not configured. Add the EXPO_PUBLIC_EMAILJS_* values from .env.example to .env.local and restart Expo."}
               </Text>
             </SectionCard>
             )}
