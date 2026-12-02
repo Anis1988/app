@@ -2,3 +2,17 @@ Run the app:
 
 cmd /c npm run emu:start
 cmd /c npm run app:android
+
+Keys (all optional, see .env.example; copy it to .env.local and restart Expo):
+
+- EmailJS (story share / major news email): EXPO_PUBLIC_EMAILJS_SERVICE_ID, EXPO_PUBLIC_EMAILJS_TEMPLATE_ID,
+  EXPO_PUBLIC_EMAILJS_PUBLIC_KEY, EXPO_PUBLIC_EMAILJS_TO_EMAIL - https://dashboard.emailjs.com/admin
+- The Guardian (live headlines in News, else demo stories): EXPO_PUBLIC_GUARDIAN_API_KEY
+  - https://open-platform.theguardian.com/access/ (free developer key, 500 calls/day)
+- USDA FoodData Central (food search with calories): EXPO_PUBLIC_USDA_FDC_API_KEY
+  - https://fdc.nal.usda.gov/api-key-signup (free, 1000 requests/hour)
+- Plaid client id (display only): EXPO_PUBLIC_PLAID_CLIENT_ID, EXPO_PUBLIC_PLAID_ENV
+
+Settings -> Keys in the app shows which are set up (never the values).
+EXPO_PUBLIC_* values are built into the app and visible to anyone who has it:
+never put private keys or server secrets (EmailJS private key, Plaid secret) there.

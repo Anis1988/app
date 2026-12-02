@@ -4,6 +4,7 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -17,6 +18,9 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { APP_KEYS, isEmailJsConfigured } from "./src/config/keys";
+import { KEY_LIST } from "./src/config/keyList";
+import { fetchGuardianTopic } from "./src/services/guardianNews";
+import { FoodMatch, searchFoods } from "./src/services/foodData";
 
 // Alert.alert is a no-op in react-native-web, so on web fall back to window.alert.
 function notify(title: string, message: string) {
@@ -57,7 +61,26 @@ type NewsItem = {
   source: string;
   minutesAgo: number;
   major: boolean;
+  url?: string;
 };
+
+type LiveTopic = { items: NewsItem[]; fetchedAt: number };
+
+const LIVE_NEWS_TTL_MS = 10 * 60 * 1000;
+const GUARDIAN_GAP_MS = 1100; // free keys allow about 1 call per second
+const MAJOR_WITHIN_MINUTES = 180; // live stories this recent count as "major"
+
+function formatAge(minutes: number): string {
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 48 * 60) return `${Math.round(minutes / 60)}h ago`;
+  return `${Math.round(minutes / 1440)}d ago`;
+}
+
+function openLink(url: string) {
+  Linking.openURL(url).catch(() => notify("Could not open link", url));
+}
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 type NewsSection = {
   topic: NewsCategory;
@@ -273,16 +296,6 @@ async function sendEmailNotification(
   }
 }
 
-function maskValue(value: string): string {
-  if (!value) {
-    return "Not set";
-  }
-  if (value.length <= 8) {
-    return "********";
-  }
-  return `${value.slice(0, 4)}...${value.slice(-4)}`;
-}
-
 function SectionCard(props: { title: string; children: React.ReactNode }) {
   return (
     <View style={styles.card}>
@@ -321,13 +334,98 @@ function AppContent() {
   const [onlyMajor, setOnlyMajor] = useState(false);
   const [sendingStoryId, setSendingStoryId] = useState<string | null>(null);
   const [sendingAlert, setSendingAlert] = useState(false);
+  const guardianKey = APP_KEYS.news.guardianApiKey;
+  const [liveNews, setLiveNews] = useState<Partial<Record<NewsCategory, LiveTopic>>>({});
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const liveNewsRef = useRef<Partial<Record<NewsCategory, LiveTopic>>>({});
+  const liveInFlight = useRef(new Set<NewsCategory>());
+  const nextGuardianSlot = useRef(0);
+  const guardianKeyRejected = useRef(false);
+  const usdaKey = APP_KEYS.food.usdaApiKey;
+  const [foodQuery, setFoodQuery] = useState("");
+  const [foodResults, setFoodResults] = useState<FoodMatch[] | null>(null);
+  const [foodSearching, setFoodSearching] = useState(false);
+  const [foodError, setFoodError] = useState<string | null>(null);
+  const foodSearchSeq = useRef(0);
+
+  // Optional live headlines from The Guardian, one topic at a time (rate limit), cached 10 min.
+  useEffect(() => {
+    if (!guardianKey || activeTab !== "news" || guardianKeyRejected.current) {
+      return;
+    }
+    const storeLive = (topic: NewsCategory, entry: LiveTopic) => {
+      liveNewsRef.current = { ...liveNewsRef.current, [topic]: entry };
+      setLiveNews(liveNewsRef.current);
+    };
+    const now = Date.now();
+    const due = preferredCategories.filter((topic) => {
+      const cached = liveNewsRef.current[topic];
+      const fresh = cached && now - cached.fetchedAt < LIVE_NEWS_TTL_MS;
+      return !fresh && !liveInFlight.current.has(topic);
+    });
+    if (due.length === 0) {
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      setLiveLoading(true);
+      for (const topic of due) {
+        if (cancelled || guardianKeyRejected.current) break;
+        if (liveInFlight.current.has(topic)) continue;
+        liveInFlight.current.add(topic);
+        try {
+          // Reserve the next free slot before waiting, so overlapping runs stay 1 call/second.
+          const slot = Math.max(Date.now(), nextGuardianSlot.current);
+          nextGuardianSlot.current = slot + GUARDIAN_GAP_MS;
+          if (slot > Date.now()) await wait(slot - Date.now());
+          if (guardianKeyRejected.current) break;
+          const stories = await fetchGuardianTopic(topic, guardianKey);
+          const fetchedAt = Date.now();
+          const items: NewsItem[] = stories.map((story) => {
+            const minutesAgo = Math.max(0, Math.round((fetchedAt - story.publishedAt) / 60000));
+            return {
+              id: story.id,
+              category: topic,
+              title: story.title,
+              summary: story.summary,
+              source: story.source,
+              minutesAgo,
+              major: minutesAgo <= MAJOR_WITHIN_MINUTES,
+              url: story.url,
+            };
+          });
+          storeLive(topic, { items, fetchedAt });
+          setLiveError(null);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "Live news failed.";
+          setLiveError(message);
+          if (message.includes("rejected the API key")) {
+            guardianKeyRejected.current = true;
+          }
+          // Remember the failure for this topic so it is not retried until the cache expires.
+          storeLive(topic, { items: liveNewsRef.current[topic]?.items ?? [], fetchedAt: Date.now() });
+        } finally {
+          liveInFlight.current.delete(topic);
+        }
+      }
+      if (!cancelled) setLiveLoading(false);
+    })();
+
+    return () => {
+      cancelled = true;
+      setLiveLoading(false);
+    };
+  }, [guardianKey, activeTab, preferredCategories]);
 
   const newsSections = useMemo(() => {
     const query = newsQuery.trim().toLowerCase();
 
     return preferredCategories
       .map((topic) => {
-        let items = NEWS_LIBRARY[topic].slice(0, storiesPerTopic);
+        const live = liveNews[topic]?.items;
+        let items = (live && live.length > 0 ? live : NEWS_LIBRARY[topic]).slice(0, storiesPerTopic);
 
         if (onlyMajor) {
           items = items.filter((item) => item.major);
@@ -347,7 +445,7 @@ function AppContent() {
         } satisfies NewsSection;
       })
       .filter((section) => section.data.length > 0);
-  }, [preferredCategories, storiesPerTopic, onlyMajor, newsQuery]);
+  }, [preferredCategories, storiesPerTopic, onlyMajor, newsQuery, liveNews]);
 
   const filteredNews = useMemo(() => {
     return newsSections.flatMap((section) => section.data);
@@ -455,7 +553,8 @@ function AppContent() {
           `Title: ${item.title}`,
           `Source: ${item.source}`,
           `Category: ${TOPIC_LABELS[item.category]}`,
-          `Published: ${item.minutesAgo} minutes ago`,
+          `Published: ${formatAge(item.minutesAgo)}`,
+          ...(item.url ? [`Link: ${item.url}`] : []),
           "",
           "Summary:",
           item.summary,
@@ -488,6 +587,33 @@ function AppContent() {
       "Plaid Connected (Mock)",
       "Bank connection simulated. Replace placeholder Plaid keys and Link flow with your real implementation."
     );
+  }
+
+  async function handleFoodSearch() {
+    const query = foodQuery.trim();
+    if (!usdaKey || !query || foodSearching) {
+      return;
+    }
+    const seq = ++foodSearchSeq.current;
+    setFoodSearching(true);
+    setFoodError(null);
+    try {
+      const results = await searchFoods(query, usdaKey);
+      if (seq === foodSearchSeq.current) setFoodResults(results);
+    } catch (error) {
+      if (seq === foodSearchSeq.current) {
+        setFoodResults(null);
+        setFoodError(error instanceof Error ? error.message : "Food search failed.");
+      }
+    } finally {
+      if (seq === foodSearchSeq.current) setFoodSearching(false);
+    }
+  }
+
+  function pickFood(match: FoodMatch) {
+    setFoodName(match.brand ? `${match.name} (${match.brand})` : match.name);
+    setFoodCalories(String(match.serving ? match.serving.kcal : match.kcalPer100g));
+    setFoodResults(null);
   }
 
   function addFoodLog() {
@@ -565,6 +691,15 @@ function AppContent() {
                   <Text style={styles.heroTitle}>Futuristic News Stream</Text>
                   <Text style={styles.heroBody}>
                     Choose topics, tune story volume, and tap the mail icon on any story to send that article via EmailJS.
+                  </Text>
+                  <Text style={styles.liveStatus}>
+                    {!guardianKey
+                      ? "Demo stories · add a Guardian key in Settings → Keys for live news"
+                      : liveLoading
+                        ? "Loading live headlines from The Guardian..."
+                        : liveError
+                          ? `Live news problem: ${liveError} Showing demo stories where needed.`
+                          : "Live headlines from The Guardian · tap a title to open it"}
                   </Text>
                   <View style={styles.heroStatRow}>
                     <View style={styles.heroStatBox}>
@@ -667,7 +802,7 @@ function AppContent() {
                   <View style={styles.newsTopRow}>
                     <Text style={styles.newsMeta}>{item.source}</Text>
                     <View style={styles.newsTopRight}>
-                      <Text style={styles.newsMeta}>{item.minutesAgo}m ago</Text>
+                      <Text style={styles.newsMeta}>{formatAge(item.minutesAgo)}</Text>
                       <Pressable
                         style={[
                           styles.shareButton,
@@ -688,9 +823,14 @@ function AppContent() {
                       </Pressable>
                     </View>
                   </View>
-                  <Text style={styles.newsTitle}>
+                  <Text
+                    style={styles.newsTitle}
+                    onPress={item.url ? () => openLink(item.url!) : undefined}
+                    accessibilityRole={item.url ? "link" : undefined}
+                  >
                     {item.major ? "MAJOR / " : ""}
                     {item.title}
+                    {item.url ? " ↗" : ""}
                   </Text>
                   <Text style={styles.newsSummary}>{item.summary}</Text>
                   <View style={styles.newsTagRow}>
@@ -716,7 +856,9 @@ function AppContent() {
             <>
               <SectionCard title="Bank Connection (Plaid)">
                 <Text style={styles.bodyText}>Status: {connectedToPlaid ? "Connected" : "Not connected"}</Text>
-                <Text style={styles.bodyText}>Plaid Client ID: {maskValue(APP_KEYS.plaid.clientId)}</Text>
+                <Text style={styles.bodyText}>
+                  Plaid Client ID: {APP_KEYS.plaid.clientId ? "✓ Set up" : "○ Missing"}
+                </Text>
                 <Text style={styles.bodyText}>Environment: {APP_KEYS.plaid.plaidEnv}</Text>
                 <Text style={styles.smallNote}>
                   Use clientId + secret on backend. Link token should be generated server-side and sent to app.
@@ -760,6 +902,54 @@ function AppContent() {
 
           {activeTab === "calories" && (
             <>
+              {usdaKey ? (
+                <SectionCard title="Food Search (USDA)">
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Search a food, e.g. banana"
+                    placeholderTextColor="#7f8b99"
+                    value={foodQuery}
+                    onChangeText={setFoodQuery}
+                    onSubmitEditing={handleFoodSearch}
+                    returnKeyType="search"
+                  />
+                  <Pressable
+                    style={[styles.primaryButton, foodSearching && styles.shareButtonDisabled]}
+                    onPress={handleFoodSearch}
+                    disabled={foodSearching}
+                  >
+                    <Text style={styles.primaryButtonText}>{foodSearching ? "Searching..." : "Search"}</Text>
+                  </Pressable>
+                  {foodError ? <Text style={styles.errorText}>{foodError}</Text> : null}
+                  {foodResults && foodResults.length === 0 ? (
+                    <Text style={styles.smallNote}>No foods with calorie data found.</Text>
+                  ) : null}
+                  {foodResults?.map((match) => (
+                    <Pressable
+                      key={match.id}
+                      style={styles.foodResult}
+                      onPress={() => pickFood(match)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Use ${match.name}`}
+                    >
+                      <Text style={styles.bodyText}>
+                        {match.name}
+                        {match.brand ? ` · ${match.brand}` : ""}
+                      </Text>
+                      <Text style={styles.smallNote}>
+                        {match.serving
+                          ? `${match.serving.kcal} kcal per serving (${match.serving.label || `${match.serving.size} ${match.serving.unit}`}) · `
+                          : ""}
+                        {match.kcalPer100g} kcal / 100 g
+                      </Text>
+                    </Pressable>
+                  ))}
+                  {foodResults ? (
+                    <Text style={styles.smallNote}>Tap a food to fill the form below. Data: USDA FoodData Central.</Text>
+                  ) : null}
+                </SectionCard>
+              ) : null}
+
               <SectionCard title="Daily Calorie Trackers">
                 <TextInput
                   style={styles.input}
@@ -803,20 +993,49 @@ function AppContent() {
           )}
 
           {activeTab === "settings" && (
+            <>
             <SectionCard title="Notifications & EmailJS">
               <View style={styles.rowBetween}>
                 <Text style={styles.bodyText}>Enable EmailJS Alerts</Text>
                 <Switch value={emailAlertsEnabled} onValueChange={setEmailAlertsEnabled} />
               </View>
-              <Text style={styles.bodyText}>EmailJS Service ID: {maskValue(APP_KEYS.emailJs.serviceId)}</Text>
-              <Text style={styles.bodyText}>EmailJS Template ID: {maskValue(APP_KEYS.emailJs.templateId)}</Text>
-              <Text style={styles.bodyText}>Target email: {maskValue(APP_KEYS.emailJs.toEmail)}</Text>
               <Text style={styles.smallNote}>
                 {isEmailJsConfigured
                   ? "EmailJS keys are loaded from EXPO_PUBLIC_EMAILJS_* env vars."
                   : "EmailJS is not configured. Add the EXPO_PUBLIC_EMAILJS_* values from .env.example to .env.local and restart Expo."}
               </Text>
             </SectionCard>
+
+            <SectionCard title="🗝️ Keys">
+              <Text style={styles.smallNote}>
+                Values are never shown here. Add them to .env.local (see .env.example), then restart Expo.
+              </Text>
+              {KEY_LIST.map((key) => (
+                <View key={key.name} style={styles.keyRow}>
+                  <View style={styles.rowBetween}>
+                    <Text style={styles.keyName}>{key.name}</Text>
+                    <Text style={key.isSet ? styles.keySet : styles.keyMissing}>
+                      {key.isSet ? "✓ Set up" : "○ Missing"}
+                    </Text>
+                  </View>
+                  <Text style={styles.bodyText}>{key.purpose}</Text>
+                  {key.envNames.map((envName) => (
+                    <Text key={envName} style={styles.keyEnv}>
+                      {envName}
+                    </Text>
+                  ))}
+                  <Pressable
+                    style={styles.keyLink}
+                    onPress={() => openLink(key.getKeyUrl)}
+                    accessibilityRole="link"
+                    accessibilityLabel={`Get key for ${key.name}`}
+                  >
+                    <Text style={styles.keyLinkText}>Get key ↗</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </SectionCard>
+            </>
             )}
           </ScrollView>
         )}
@@ -1221,6 +1440,58 @@ const styles = StyleSheet.create({
     color: "#f3fcff",
     fontWeight: "800",
     marginTop: 8,
+  },
+  liveStatus: {
+    color: "#9cecff",
+    fontSize: 12,
+    marginBottom: 12,
+  },
+  errorText: {
+    color: "#ffb4a8",
+    marginTop: 8,
+  },
+  foodResult: {
+    marginTop: 8,
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "rgba(165, 206, 245, 0.3)",
+    backgroundColor: "rgba(11, 25, 45, 0.45)",
+  },
+  keyRow: {
+    marginTop: 12,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: "rgba(173, 210, 255, 0.2)",
+  },
+  keyName: {
+    color: "#f0f9ff",
+    fontWeight: "800",
+    flexShrink: 1,
+  },
+  keySet: {
+    color: "#7dffc4",
+    fontWeight: "800",
+  },
+  keyMissing: {
+    color: "#ffd27d",
+    fontWeight: "800",
+  },
+  keyEnv: {
+    color: "#b9d0eb",
+    fontSize: 12,
+    fontFamily: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }),
+    marginBottom: 2,
+  },
+  keyLink: {
+    alignSelf: "flex-start",
+    marginTop: 8,
+    minHeight: 44,
+    justifyContent: "center",
+  },
+  keyLinkText: {
+    color: "#9cecff",
+    fontWeight: "800",
   },
   input: {
     backgroundColor: "rgba(11, 25, 45, 0.62)",
